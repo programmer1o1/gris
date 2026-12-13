@@ -83,7 +83,7 @@ def run(*args, cwd=None):
 
 def heading(text):
     print()
-    print(f"── {text} " + "─" * max(0, 48 - len(text)))
+    print(f"-- {text} " + "-" * max(0, 48 - len(text)))
     print()
 
 
