@@ -101,8 +101,8 @@ def patch_macos_plist(app_path):
     info["CFBundleName"] = "gris.exe"
     info["CFBundleDisplayName"] = "gris.exe"
     info["CFBundleIdentifier"] = "com.gris.editor"
-    info["CFBundleVersion"] = "0.94b"
-    info["CFBundleShortVersionString"] = "0.94b"
+    info["CFBundleVersion"] = "1.0"
+    info["CFBundleShortVersionString"] = "1.0"
     info["NSHighResolutionCapable"] = True
     with open(plist_path, "wb") as f:
         plistlib.dump(info, f)

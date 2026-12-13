@@ -2471,7 +2471,7 @@ class GrisApp:
             info = tk.Frame(body, bg=COL_TILE, highlightthickness=1, highlightbackground="#929292")
             info.pack(fill="x", padx=si(10), pady=si(4))
             specs = [
-                ("Version", "0.94b (Internal Build)"),
+                ("Version", "1.0 (Internal Build)"),
                 ("Active Scene", self.scene_name),
                 ("File Formats", "DME Scene (.dme), GRIS Mesh (.gobj), OBJ (.obj)"),
                 ("Renderer", "Software 3D Viewport (527x369)"),
