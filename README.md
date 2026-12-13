@@ -14,6 +14,20 @@ python3 gris.py
 
 Requires Python 3 with `tkinter` (no extra packages needed). On macOS, it launches directly with the custom retro title bar. You can switch back to the native OS title bar at any time under `view`.
 
+## Build Native Binaries
+
+Install PyInstaller (`pip install pyinstaller`) and run:
+
+```bash
+python3 build.py
+```
+
+- **macOS**: builds `dist/gris.app` and `dist/gris-macos-<arch>.zip` (add `--dmg` for a `.dmg` disk image).
+- **Windows**: builds `dist/gris.exe` and `dist/gris-windows-x64.zip`.
+- **Linux**: builds `dist/gris` and `dist/gris-linux-x64.tar.gz` (with `.desktop` entry and icon).
+
+GitHub Actions (`.github/workflows/build.yml`) builds macOS, Windows, and Linux artifacts on every push and automatically publishes a GitHub Release when a `v*` tag is pushed.
+
 ## Tools
 
 - **CREATE OBJECT**: Spawn a Cube, Sphere, Cone, Square, Circle, Oval, or Triangle.

@@ -17,17 +17,37 @@ Run:
     python3 gris/gris.py
 """
 
+import atexit
+import base64
 import json
 import math
 import os
 import random
+import struct
 import sys
+import tempfile
 import tkinter as tk
 import tkinter.font as tkfont
+import zlib
 from tkinter import colorchooser, filedialog, messagebox
 
-HERE = os.path.dirname(os.path.abspath(__file__))
-SAVES_DIR = os.path.join(HERE, "saves")
+HERE = os.path.dirname(os.path.abspath(sys.executable if getattr(sys, "frozen", False) else __file__))
+if getattr(sys, "frozen", False):
+    if sys.platform == "darwin":
+        SAVES_DIR = os.path.expanduser("~/Library/Application Support/gris/saves")
+    elif sys.platform == "win32":
+        SAVES_DIR = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "gris", "saves")
+    else:
+        SAVES_DIR = os.path.join(os.environ.get("XDG_DATA_HOME", os.path.expanduser("~/.local/share")), "gris", "saves")
+else:
+    SAVES_DIR = os.path.join(HERE, "saves")
+try:
+    os.getcwd()
+except OSError:
+    try:
+        os.chdir(HERE)
+    except OSError:
+        pass
 
 BASE_W, BASE_H = 770, 576
 DEFAULT_SCALE = 1.0  # Exact 1:1 (renders at native 2x Retina sharpness on macOS)
@@ -715,6 +735,245 @@ def inside(rect, x, y):
     return rect[0] <= x <= rect[2] and rect[1] <= y <= rect[3]
 
 
+# Exact 1:1 top-left title bar icon geometry (shared by title bar + custom cursor)
+TITLE_ICON_POLYS = (
+    # Main black silhouette (left barb + thick diagonal shaft + arrowhead base)
+    ("#121212", (
+        (14.5, 1.5),   # top tip
+        (25.2, 7.0),   # right arrowhead corner
+        (21.8, 9.8),   # right shaft neck
+        (29.2, 21.8),  # shaft bottom-right
+        (27.0, 26.0),  # shaft butt-right
+        (25.2, 25.6),  # shaft butt-left
+        (18.0, 12.6),  # left shaft neck
+        (15.6, 11.8),  # inner barb notch
+        (11.5, 14.4),  # left barb tip
+        (12.6, 6.8),   # upper-left leading edge
+    )),
+    # Upper-front shaded dark-gray arrowhead facet
+    ("#484848", (
+        (14.5, 1.8),
+        (24.6, 6.9),
+        (21.4, 9.1),
+        (12.9, 7.8),
+    )),
+    # Subtle brighter gray top bevel along the leading edge of the tip
+    ("#666666", (
+        (14.6, 2.0),
+        (20.8, 5.2),
+        (16.2, 6.4),
+        (13.5, 5.4),
+    )),
+)
+
+
+def _pt_in_poly(x, y, poly):
+    inside_flag = False
+    n = len(poly)
+    j = n - 1
+    for i in range(n):
+        xi, yi = poly[i]
+        xj, yj = poly[j]
+        if ((yi > y) != (yj > y)) and (x < (xj - xi) * (y - yi) / (yj - yi) + xi):
+            inside_flag = not inside_flag
+        j = i
+    return inside_flag
+
+
+def build_icon_cursor():
+    """Rasterize the 1:1 title bar icon into a crisp 2x Retina (64x64 @ 144 DPI) PNG-in-CUR file."""
+    scale = 2  # 2x Retina backing pixels for 32x32 logical pt cursor
+    w = h = 32 * scale
+    # Shift icon so tip (14.5, 1.5) lands cleanly at logical hotspot (4, 1) -> pixel (8, 2)
+    ox, oy = 10.5, 0.5
+    hx, hy = 4, 1
+    layers = [
+        (tuple(int(col[k:k + 2], 16) for k in (1, 3, 5)),
+         tuple(((px - ox) * scale, (py - oy) * scale) for px, py in pts))
+        for col, pts in TITLE_ICON_POLYS
+    ]
+
+    # 4x4 supersampled rasterization at 64x64 (effective 256x256) for razor-crisp Retina edges
+    ss = 4
+    inv_n = 1.0 / (ss * ss)
+    grid = [[(0, 0, 0, 0) for _ in range(w)] for _ in range(h)]
+    for y in range(h):
+        for x in range(w):
+            sr = sg = sb = sa = 0
+            for sy in range(ss):
+                py = y + (sy + 0.5) / ss
+                for sx in range(ss):
+                    px = x + (sx + 0.5) / ss
+                    hit = None
+                    for rgb, poly in layers:
+                        if _pt_in_poly(px, py, poly):
+                            hit = rgb
+                    if hit is not None:
+                        sr += hit[0]
+                        sg += hit[1]
+                        sb += hit[2]
+                        sa += 255
+            if sa:
+                cnt = sa / 255.0
+                grid[y][x] = (
+                    int(round(sr / cnt)),
+                    int(round(sg / cnt)),
+                    int(round(sb / cnt)),
+                    int(round(sa * inv_n)),
+                )
+
+    # Hairline 1-device-pixel (0.5pt) #9c9c9c rim behind silhouette:
+    # invisible on #a6a6a6 chrome, razor-sharp outline over #000000 3D viewport
+    rim_rgb = (156, 156, 156)
+    rim_a = 190
+    out = [row[:] for row in grid]
+    for y in range(h):
+        for x in range(w):
+            r, g, b, a = grid[y][x]
+            if a >= 250:
+                continue
+            has_nb = False
+            for dx, dy in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+                nx, ny = x + dx, y + dy
+                if 0 <= nx < w and 0 <= ny < h and grid[ny][nx][3] >= 140:
+                    has_nb = True
+                    break
+            if has_nb:
+                fa = a / 255.0
+                ba = (rim_a / 255.0) * (1.0 - fa)
+                oa = fa + ba
+                if oa > 0:
+                    out[y][x] = (
+                        int(round((r * fa + rim_rgb[0] * ba) / oa)),
+                        int(round((g * fa + rim_rgb[1] * ba) / oa)),
+                        int(round((b * fa + rim_rgb[2] * ba) / oa)),
+                        int(round(oa * 255.0)),
+                    )
+
+    # Encode 64x64 RGBA PNG with pHYs = 144 DPI (5669 px/m) so macOS renders at 32x32pt @ 2x Retina
+    def _png_chunk(tag, body):
+        return (struct.pack(">I", len(body)) + tag + body
+                + struct.pack(">I", zlib.crc32(tag + body) & 0xFFFFFFFF))
+
+    raw = bytearray()
+    for y in range(h):
+        raw.append(0)
+        for x in range(w):
+            raw.extend(out[y][x])
+    png_data = (
+        b"\x89PNG\r\n\x1a\n"
+        + _png_chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 6, 0, 0, 0))
+        + _png_chunk(b"pHYs", struct.pack(">IIB", 5669, 5669, 1))
+        + _png_chunk(b"IDAT", zlib.compress(bytes(raw), 9))
+        + _png_chunk(b"IEND", b"")
+    )
+
+    icondir = struct.pack("<HHH", 0, 2, 1)
+    entry = struct.pack("<BBBBHHII", w, h, 0, 0, hx, hy, len(png_data), 22)
+    cur_data = icondir + entry + png_data
+
+    fd, path = tempfile.mkstemp(prefix="gris_cursor_", suffix=".cur")
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(cur_data)
+    except Exception:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+        raise
+
+    def _cleanup(p=path):
+        try:
+            os.unlink(p)
+        except OSError:
+            pass
+
+    atexit.register(_cleanup)
+    return path
+
+
+def build_app_icon_png(size=128):
+    """Build a crisp retro gris.exe Dock / Taskbar icon PNG from TITLE_ICON_POLYS."""
+    w = h = size
+    # Map icon bbox (x: 11.5..29.2, y: 1.5..26.0) centered cleanly inside a 128x128 retro tile
+    pad = size * 0.16
+    scale = (size - 2 * pad) / 24.5
+    cx_src, cy_src = 20.35, 13.75
+    cx_dst, cy_dst = size * 0.50, size * 0.51
+    layers = [
+        (tuple(int(col[k:k + 2], 16) for k in (1, 3, 5)),
+         tuple(((px - cx_src) * scale + cx_dst, (py - cy_src) * scale + cy_dst) for px, py in pts))
+        for col, pts in TITLE_ICON_POLYS
+    ]
+
+    # Rounded retro icon tile (matches gris.exe chrome palette)
+    margin = int(round(size * 0.05))
+    rad = size * 0.14
+    x0, y0, x1, y1 = margin, margin, size - margin - 1, size - margin - 1
+    bevel = max(2, int(round(size * 0.025)))
+
+    def _in_rrect(x, y, rx0, ry0, rx1, ry1, r):
+        if x < rx0 or x > rx1 or y < ry0 or y > ry1:
+            return False
+        dx = max(rx0 + r - x, 0.0, x - (rx1 - r))
+        dy = max(ry0 + r - y, 0.0, y - (ry1 - r))
+        return dx * dx + dy * dy <= r * r
+
+    ss = 2
+    inv_n = 1.0 / (ss * ss)
+    raw = bytearray()
+    for y in range(h):
+        raw.append(0)
+        for x in range(w):
+            sr = sg = sb = sa = 0
+            for sy in range(ss):
+                py = y + (sy + 0.5) / ss
+                for sx in range(ss):
+                    px = x + (sx + 0.5) / ss
+                    if not _in_rrect(px, py, x0, y0, x1, y1, rad):
+                        continue
+                    # Outer dark border
+                    if not _in_rrect(px, py, x0 + 2, y0 + 2, x1 - 2, y1 - 2, max(1.0, rad - 2)):
+                        col = (74, 74, 74)
+                    # Subtle top/left highlight bevel & bottom/right shadow bevel
+                    elif px < x0 + 2 + bevel or py < y0 + 2 + bevel:
+                        col = (214, 215, 214)
+                    elif px > x1 - 2 - bevel or py > y1 - 2 - bevel:
+                        col = (128, 128, 128)
+                    else:
+                        col = (182, 183, 182)
+                    # Foreground gris.exe arrow/hammer icon
+                    for rgb, poly in layers:
+                        if _pt_in_poly(px, py, poly):
+                            col = rgb
+                    sr += col[0]
+                    sg += col[1]
+                    sb += col[2]
+                    sa += 255
+            if sa:
+                cnt = sa / 255.0
+                raw.extend((
+                    int(round(sr / cnt)),
+                    int(round(sg / cnt)),
+                    int(round(sb / cnt)),
+                    int(round(sa * inv_n)),
+                ))
+            else:
+                raw.extend((0, 0, 0, 0))
+
+    def _chunk(tag, body):
+        return (struct.pack(">I", len(body)) + tag + body
+                + struct.pack(">I", zlib.crc32(tag + body) & 0xFFFFFFFF))
+
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + _chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 6, 0, 0, 0))
+        + _chunk(b"IDAT", zlib.compress(bytes(raw), 9))
+        + _chunk(b"IEND", b"")
+    )
+
+
 # ---------------------------------------------------------------------------
 # Application — 100% From-Scratch Crisp Retina Vector UI
 # ---------------------------------------------------------------------------
@@ -730,6 +989,23 @@ class GrisApp:
         root.title(f"gris.exe - {self.scene_name}")
         root.configure(bg=COL_BAR)
         root.resizable(False, False)
+
+        self._cursor = ""
+        try:
+            cur_path = build_icon_cursor()
+            cur_spec = f"@{cur_path}"
+            root.configure(cursor=cur_spec)
+            self._cursor = cur_spec
+        except (tk.TclError, OSError):
+            self._cursor = ""
+
+        # Dock / Taskbar / Alt-Tab app icon (applied after geometry so macOS does not lock 200x200)
+        self._app_icon = None
+        try:
+            png_bytes = build_app_icon_png(128)
+            self._app_icon = tk.PhotoImage(data=base64.b64encode(png_bytes).decode("ascii"))
+        except tk.TclError:
+            self._app_icon = None
 
         fam = set(tkfont.families(root))
         self.ui_font = next((f for f in ("Century Gothic", "Avenir Next", "Avenir", "Futura", "Helvetica")
@@ -747,6 +1023,8 @@ class GrisApp:
         self.tool = None
         self.int_mode = False
         self.int_modal = None
+        self.info_modal = None
+        self._cursor_dirty = False
         self._int_after_id = None
         self._int_transitioning = False
         self.autopan = False
@@ -773,6 +1051,12 @@ class GrisApp:
         apply_borderless(root, True)
 
         self._build()
+        if self._app_icon is not None:
+            try:
+                root.iconphoto(True, self._app_icon)
+            except tk.TclError:
+                pass
+        self._apply_geometry(center=True)
         self.render()
         root.after(10, self._ensure_borderless)
         self._tick()
@@ -796,11 +1080,37 @@ class GrisApp:
             x, y = max(20, (sw - w) // 2), max(30, (sh - h) // 2)
         else:
             x, y = self.root.winfo_x(), self.root.winfo_y()
+        self.root.minsize(w, h)
+        self.root.maxsize(w, h)
         self.root.geometry(f"{w}x{h}+{x}+{y}")
 
     def _ensure_borderless(self):
         if not self.use_native_bar and not self._minimizing:
             apply_borderless(self.root, True)
+
+    def _apply_cursor_tree(self, widget):
+        """Recursively apply the custom Retina cursor to widget and all descendants."""
+        if not self._cursor:
+            return
+        try:
+            widget.configure(cursor=self._cursor)
+        except tk.TclError:
+            pass
+        for child in widget.winfo_children():
+            self._apply_cursor_tree(child)
+
+    def _force_cursor(self, _e=None, force=False):
+        """Re-push our custom cursor only after focus loss or native dialogs (zero flicker)."""
+        if not self._cursor:
+            return
+        if not force and not self._cursor_dirty:
+            return
+        self._cursor_dirty = False
+        try:
+            self.root.configure(cursor="")
+            self.root.configure(cursor=self._cursor)
+        except tk.TclError:
+            pass
 
     def _make_dither_tile(self):
         cell = max(4, self._si(4))
@@ -824,9 +1134,11 @@ class GrisApp:
             w.destroy()
         self.popups = []
         self.int_modal = None
+        self.info_modal = None
 
         win_w, win_h = self._si(BASE_W), self._si(BASE_H)
-        c = self.cv = tk.Canvas(self.root, width=win_w, height=win_h, highlightthickness=0, bd=0, bg=COL_BAR)
+        c = self.cv = tk.Canvas(self.root, width=win_w, height=win_h, highlightthickness=0, bd=0,
+                                bg=COL_BAR, cursor=self._cursor)
         c.place(x=0, y=0)
 
         # 1. Crisp 4x4 checkerboard dither workspace (inset 12px on sides/bottom)
@@ -851,7 +1163,7 @@ class GrisApp:
         # 4. 3D Viewport bezel + Live Canvas
         self._draw_shadow_box(c, *VP_FRAME, fill=COL_PANEL, tags=("vp_frame",))
         self.vp = tk.Canvas(c, width=self._si(VP_W), height=self._si(VP_H),
-                            bg="#000000", highlightthickness=0, bd=0)
+                            bg="#000000", highlightthickness=0, bd=0, cursor=self._cursor)
         self.vp_item = c.create_window(self._si(VP_X), self._si(VP_Y), anchor="nw", window=self.vp)
 
         # 5. Playback bar
@@ -884,6 +1196,8 @@ class GrisApp:
 
         r = self.root
         r.bind("<Map>", self._on_map)
+        r.bind("<FocusOut>", lambda _e: setattr(self, "_cursor_dirty", True))
+        r.bind("<FocusIn>", self._force_cursor)
         r.bind("<Escape>", lambda e: self._cancel())
         r.bind("<F5>", lambda e: self.add_ai())
         r.bind("<F6>", lambda e: self.remove_ai())
@@ -897,40 +1211,16 @@ class GrisApp:
         for k in "aAbB":
             r.bind(f"<KeyPress-{k}>", lambda e, k=k.lower(): self._int_key(k))
         r.bind("<space>", lambda e: self._on_space())
+        r.bind("<Return>", lambda e: self._close_info_dialog() if self.info_modal is not None else None)
 
     def _draw_title_and_menu(self, c):
         s = self._s
         # Exact 1:1 top-left angled 3D arrow/hammer icon traced from reference (x=11..29, y=1.5..26)
-        # Main black silhouette (left barb + thick diagonal shaft + arrowhead base)
-        c.create_polygon(
-            s(14.5), s(1.5),   # top tip
-            s(25.2), s(7.0),   # right arrowhead corner
-            s(21.8), s(9.8),   # right shaft neck
-            s(29.2), s(21.8),  # shaft bottom-right
-            s(27.0), s(26.0),  # shaft butt-right
-            s(25.2), s(25.6),  # shaft butt-left
-            s(18.0), s(12.6),  # left shaft neck
-            s(15.6), s(11.8),  # inner barb notch
-            s(11.5), s(14.4),  # left barb tip
-            s(12.6), s(6.8),   # upper-left leading edge
-            fill="#121212", outline=""
-        )
-        # Upper-front shaded dark-gray arrowhead facet (lines 2..9 of reference)
-        c.create_polygon(
-            s(14.5), s(1.8),
-            s(24.6), s(6.9),
-            s(21.4), s(9.1),
-            s(12.9), s(7.8),
-            fill="#484848", outline=""
-        )
-        # Subtle brighter gray top bevel along the leading edge of the tip
-        c.create_polygon(
-            s(14.6), s(2.0),
-            s(20.8), s(5.2),
-            s(16.2), s(6.4),
-            s(13.5), s(5.4),
-            fill="#666666", outline=""
-        )
+        for fill, pts in TITLE_ICON_POLYS:
+            flat = []
+            for px, py in pts:
+                flat.extend((s(px), s(py)))
+            c.create_polygon(*flat, fill=fill, outline="")
 
         title = "gris.exe" if self.int_mode else f"gris.exe - {self.scene_name}"
         c.create_text(s(31), s(14), anchor="w", text=title, fill=COL_TEXT,
@@ -1210,6 +1500,7 @@ class GrisApp:
         if self._minimizing and not self.use_native_bar:
             self._minimizing = False
             self.root.after(20, self._ensure_borderless)
+            self.root.after(40, lambda: self._force_cursor(force=True))
 
     def _shade(self):
         self._close_popups()
@@ -1241,9 +1532,10 @@ class GrisApp:
     def _hover(self, e):
         x, y = e.x / self.scale, e.y / self.scale
         pb_vis = self.cv.itemcget("pb_group", "state") != "hidden"
-        hot = any(inside(rc, x, y) for d in (TILES, BOTTOM_BTNS, MENUS, TITLE_BTNS)
-                  for rc in d.values()) or (pb_vis and any(inside(rc, x, y) for rc in PB_BTNS.values()))
-        self.cv.configure(cursor="hand2" if hot else "")
+        if not self._cursor:
+            hot = any(inside(rc, x, y) for d in (TILES, BOTTOM_BTNS, MENUS, TITLE_BTNS)
+                      for rc in d.values()) or (pb_vis and any(inside(rc, x, y) for rc in PB_BTNS.values()))
+            self.cv.configure(cursor="hand2" if hot else "")
         for name, rc in MENUS.items():
             self.cv.itemconfigure(f"mbg_{name}", fill="#bdbdbd" if inside(rc, x, y) else "")
         for key, rc in TITLE_BTNS.items():
@@ -1304,6 +1596,7 @@ class GrisApp:
     def _cancel(self):
         self._close_popups()
         self._close_int_modal()
+        self._close_info_dialog()
         self.set_tool(None)
         self.set_status("")
         self.render()
@@ -1363,6 +1656,7 @@ class GrisApp:
         cy = max(self._si(30), min(y, win_h - ph - self._si(4)))
         f.place(x=cx, y=cy)
         f.lift()
+        self._apply_cursor_tree(f)
         self.popups.append(f)
         return f
 
@@ -1572,6 +1866,7 @@ class GrisApp:
     def _pick_hex(self, for_brush=False):
         self._close_popups()
         c = colorchooser.askcolor(title="Pick Hex", parent=self.root)
+        self._force_cursor(force=True)
         if c and c[1]:
             if for_brush:
                 self._select_brush(c[1])
@@ -1641,6 +1936,7 @@ class GrisApp:
                 defaultextension=".gobj",
                 filetypes=[("Gris Object", "*.gobj"), ("Wavefront OBJ", "*.obj"), ("All files", "*.*")]
             )
+            self._force_cursor(force=True)
             if not path:
                 return None
         try:
@@ -1696,6 +1992,7 @@ class GrisApp:
                 ("All files", "*.*"),
             ]
         )
+        self._force_cursor(force=True)
         if path:
             self.load_object_from_path(path)
 
@@ -1737,6 +2034,7 @@ class GrisApp:
                 defaultextension=".dme",
                 filetypes=[("Gris Scene", "*.dme"), ("All files", "*.*")]
             )
+            self._force_cursor(force=True)
             if not path:
                 return None
         payload = {
@@ -1782,6 +2080,7 @@ class GrisApp:
                 initialdir=init_dir,
                 filetypes=[("Gris Scene", "*.dme"), ("All files", "*.*")]
             )
+            self._force_cursor(force=True)
             if not path:
                 return False
         try:
@@ -1903,7 +2202,7 @@ class GrisApp:
         row.pack(pady=(0, self._si(16)))
         for letter, col, word, fn in (("A", "#d01010", "Yes", self.submit_int),
                                       ("B", "#10b020", "No", self._cancel)):
-            cell = tk.Frame(row, bg=bg, cursor="hand2")
+            cell = tk.Frame(row, bg=bg, cursor=self._cursor or "hand2")
             cell.pack(side="left", padx=self._si(16))
             a = tk.Label(cell, text=letter, bg=bg, fg=col, font=self._font(16, "bold"))
             b = tk.Label(cell, text=word, bg=bg, fg=COL_TEXT, font=self._font(14))
@@ -1912,6 +2211,7 @@ class GrisApp:
             for w in (cell, a, b):
                 w.bind("<Button-1>", lambda e, fn=fn: fn())
         m.place(x=self._si(22), y=self._si(96))
+        self._apply_cursor_tree(m)
         self.int_modal = m
 
     def _int_key(self, k):
@@ -1982,28 +2282,215 @@ class GrisApp:
         self.objects = []
         self.render()
 
-    def show_keybinds(self):
-        messagebox.showinfo(
-            "Edit keybinds",
-            "Cmd/Ctrl+S  Save Scene (.dme)\nCmd/Ctrl+O  Open Scene (.dme)\n"
-            "Cmd/Ctrl+Shift+S  Save Object (.gobj)\n"
-            "F5  Add AI\nF6  Remove AI\nF11  Switch Perspective / Observer Top-Down\n"
-            "A / B  Yes / No (INT_MENU)\nSpace  Play/Pause (or INT_MENU auto-pan)\nEsc  cancel",
-            parent=self.root
+    def _close_info_dialog(self):
+        if self.info_modal is not None:
+            try:
+                self.info_modal.destroy()
+            except tk.TclError:
+                pass
+            self.info_modal = None
+
+    def _open_software_dialog(self, title, build_body, width=400):
+        """Open a retro gris.exe-styled in-window software dialog."""
+        self._close_popups()
+        self._close_info_dialog()
+
+        s = self._s
+        si = self._si
+        dw = si(width)
+
+        # Outer wrapper with 3px retro drop shadow
+        wrap = tk.Frame(self.root, bg="#545454", bd=0, highlightthickness=0)
+        card = tk.Frame(wrap, bg=COL_BAR, highlightthickness=1, highlightbackground="#585858", width=dw)
+        card.pack(padx=(0, si(3)), pady=(0, si(3)))
+
+        # Custom italic title bar with 1:1 mini icon + flat 'x' close button (auto-stretches flush right)
+        bar_h = si(26)
+        bar = tk.Frame(card, bg=COL_BAR, height=bar_h)
+        bar.pack(fill="x")
+        bar.pack_propagate(False)
+
+        icon_c = tk.Canvas(bar, width=si(22), height=bar_h, bg=COL_BAR, highlightthickness=0, bd=0)
+        icon_c.pack(side="left", padx=(si(4), 0))
+        for fill, pts in TITLE_ICON_POLYS:
+            flat = []
+            for px, py in pts:
+                flat.extend((s((px - 10.0) * 0.82 + 2.0), s((py - 1.0) * 0.82 + 2.5)))
+            icon_c.create_polygon(*flat, fill=fill, outline="")
+
+        title_lbl = tk.Label(bar, text=title, anchor="w", bg=COL_BAR, fg=COL_TEXT,
+                             font=self._font(12, "italic"))
+        title_lbl.pack(side="left", fill="both", expand=True, padx=(si(2), si(8)))
+
+        x_btn = tk.Label(bar, text="x", bg=COL_BAR_BTN, fg=COL_TEXT,
+                         font=self._font(11, "bold"), width=3)
+        x_btn.pack(side="right", fill="y", padx=(0, si(3)), pady=si(2))
+        x_btn.bind("<Enter>", lambda _e: x_btn.configure(bg="#c6c6c6"))
+        x_btn.bind("<Leave>", lambda _e: x_btn.configure(bg=COL_BAR_BTN))
+        x_btn.bind("<Button-1>", lambda _e: self._close_info_dialog())
+
+        drag_state = {"off": None}
+
+        def _bar_down(e):
+            drag_state["off"] = (e.x_root - wrap.winfo_x(), e.y_root - wrap.winfo_y())
+
+        def _bar_move(e):
+            if drag_state["off"] is not None:
+                nx = max(si(8), min(self._si(BASE_W) - wrap.winfo_width() - si(8),
+                                    e.x_root - drag_state["off"][0]))
+                ny = max(si(30), min(self._si(BASE_H) - wrap.winfo_height() - si(8),
+                                     e.y_root - drag_state["off"][1]))
+                wrap.place(x=nx, y=ny)
+
+        for w in (bar, icon_c, title_lbl):
+            w.bind("<Button-1>", _bar_down)
+            w.bind("<B1-Motion>", _bar_move)
+            w.bind("<ButtonRelease-1>", lambda _e: drag_state.__setitem__("off", None))
+
+        # Dashed subtle divider under dialog title bar
+        tk.Frame(card, height=1, bg=COL_DASH).pack(fill="x", padx=si(6))
+
+        # Dialog body panel
+        body = tk.Frame(card, bg=COL_PANEL, highlightthickness=1, highlightbackground="#8c8c8c")
+        body.pack(fill="both", expand=True, padx=si(7), pady=si(7))
+        build_body(body)
+
+        # Bottom OK button bar
+        btn_row = tk.Frame(card, bg=COL_BAR)
+        btn_row.pack(fill="x", padx=si(7), pady=(0, si(7)))
+        ok_btn = tk.Label(
+            btn_row, text="OK", bg=COL_TILE, fg=COL_TEXT, font=self._font(11),
+            width=8, pady=si(3), highlightthickness=1, highlightbackground="#767676"
         )
+        ok_btn.pack(side="right")
+        ok_btn.bind("<Enter>", lambda _e: ok_btn.configure(bg="#c8cac9"))
+        ok_btn.bind("<Leave>", lambda _e: ok_btn.configure(bg=COL_TILE))
+        ok_btn.bind("<Button-1>", lambda _e: self._close_info_dialog())
+
+        # Center over the window
+        wrap.update_idletasks()
+        pw, ph = wrap.winfo_reqwidth(), wrap.winfo_reqheight()
+        cx = max(si(12), (self._si(BASE_W) - pw) // 2)
+        cy = max(si(36), (self._si(BASE_H) - ph) // 2)
+        wrap.place(x=cx, y=cy)
+        wrap.lift()
+        self._apply_cursor_tree(wrap)
+        self.info_modal = wrap
+
+    def _add_kv_table(self, parent, rows, key_w=17):
+        si = self._si
+        for i, item in enumerate(rows):
+            if item is None:
+                tk.Frame(parent, height=1, bg="#9a9a9a").pack(fill="x", padx=si(8), pady=si(3))
+                continue
+            if len(item) == 1:
+                tk.Label(parent, text=item[0], anchor="w", bg=COL_PANEL, fg="#262626",
+                         font=self._font(10, "bold")).pack(fill="x", padx=si(10), pady=(si(3 if i else 5), si(1)))
+                continue
+            k, v = item
+            r = tk.Frame(parent, bg=COL_PANEL)
+            r.pack(fill="x", padx=si(10), pady=0)
+            tk.Label(r, text=k, width=key_w, anchor="w", bg=COL_PANEL, fg="#141414",
+                     font=self._font(10, "bold")).pack(side="left")
+            tk.Label(r, text=v, anchor="w", bg=COL_PANEL, fg="#202020",
+                     font=self._font(10)).pack(side="left", fill="x", expand=True)
+
+    def show_keybinds(self):
+        def _body(body):
+            si = self._si
+            self._add_kv_table(body, [
+                ("Scene & Files",),
+                ("Cmd / Ctrl + S", "Save Scene (.dme)"),
+                ("Cmd / Ctrl + O", "Open Scene (.dme)"),
+                ("Cmd / Ctrl + Shift + S", "Save Selected Object (.gobj)"),
+                None,
+                ("Viewport & Tools",),
+                ("F5 / F6", "Add AI / Remove AI"),
+                ("F11", "Toggle Perspective / Observer Top-Down"),
+                ("Space", "Play / Pause (or INT_MENU Auto-Pan)"),
+                ("A / B", "Confirm Yes / No in INT_MENU"),
+                ("Esc", "Cancel Active Tool / Close Dialog"),
+            ], key_w=20)
+            tk.Frame(body, height=si(6), bg=COL_PANEL).pack()
+
+        self._open_software_dialog("gris.exe - Keybinds", _body, width=410)
 
     def show_help(self):
-        messagebox.showinfo(
-            "gris.exe",
-            "Viewport: drag to orbit (or pan in Observer top-down), right/Shift-drag to pan, wheel to zoom.\n"
-            "OBSERVER / F11: Toggle Top-Down Observer <-> Perspective view.\n"
-            "CREATE OBJECT, PAINT ATLAS, edit > Add AI (F5), EDIT VERTEX, INT_MENU > A Yes.\n"
-            "Title bar: drag to move, < shade, _ minimize, x close.",
-            parent=self.root
-        )
+        def _body(body):
+            si = self._si
+            self._add_kv_table(body, [
+                ("Viewport Navigation",),
+                ("Left Drag", "Orbit camera (or pan in Observer view)"),
+                ("Right / Shift Drag", "Pan camera"),
+                ("Scroll Wheel", "Zoom in / out"),
+                ("Click Object", "Select active object"),
+                None,
+                ("Toolbox",),
+                ("CREATE / DELETE", "Spawn primitives or remove selection"),
+                ("EDIT VERTEX", "Drag mesh vertices in 3D space"),
+                ("OBSERVER (F11)", "Switch between top-down and perspective"),
+                ("LOAD OBJECT", "Import .gobj or .obj mesh into scene"),
+                ("PAINT ATLAS", "Recolor object or paint floor in Observer"),
+                ("INT_MENU", "Submit active scene to INT_MENU"),
+                None,
+                ("Window & Playback",),
+                ("Title Bar", "Drag to move  |  < shade  |  _ min  |  x exit"),
+                ("Playback Bar", "|| pause/play   [] stop & reset   >> 2x/4x"),
+            ], key_w=18)
+            tk.Frame(body, height=si(6), bg=COL_PANEL).pack()
+
+        self._open_software_dialog("gris.exe - Controls", _body, width=440)
 
     def show_version(self):
-        messagebox.showinfo("version", "gris.exe - scene_test_1.dme (Crisp From-Scratch Python)", parent=self.root)
+        def _body(body):
+            si = self._si
+            s = self._s
+            top = tk.Frame(body, bg=COL_PANEL)
+            top.pack(fill="x", padx=si(12), pady=(si(10), si(6)))
+
+            # Crisp vector gris.exe emblem
+            icon_sz = si(42)
+            ic = tk.Canvas(top, width=icon_sz, height=icon_sz, bg=COL_TILE,
+                           highlightthickness=1, highlightbackground="#8c8c8c")
+            ic.pack(side="left", padx=(0, si(12)))
+            for fill, pts in TITLE_ICON_POLYS:
+                flat = []
+                for px, py in pts:
+                    flat.extend((s((px - 10.0) * 1.45 + 6.5), s((py - 1.0) * 1.45 + 3.0)))
+                ic.create_polygon(*flat, fill=fill, outline="")
+
+            hdr = tk.Frame(top, bg=COL_PANEL)
+            hdr.pack(side="left", fill="x", expand=True)
+            tk.Label(hdr, text="gris.exe", anchor="w", bg=COL_PANEL, fg=COL_TEXT,
+                     font=self._font(16, "italic", "bold")).pack(fill="x")
+            tk.Label(hdr, text="GRIS Scene & Mesh Authoring Tool", anchor="w",
+                     bg=COL_PANEL, fg="#2a2a2a", font=self._font(10)).pack(fill="x")
+
+            tk.Frame(body, height=1, bg="#9a9a9a").pack(fill="x", padx=si(10), pady=si(4))
+
+            info = tk.Frame(body, bg=COL_TILE, highlightthickness=1, highlightbackground="#929292")
+            info.pack(fill="x", padx=si(10), pady=si(4))
+            specs = [
+                ("Version", "0.94b (Internal Build)"),
+                ("Active Scene", self.scene_name),
+                ("File Formats", "DME Scene (.dme), GRIS Mesh (.gobj), OBJ (.obj)"),
+                ("Renderer", "Software 3D Viewport (527x369)"),
+                ("Subsystems", "Toolbox, Vertex Edit, Paint Atlas, Observer, INT_MENU"),
+            ]
+            for k, v in specs:
+                row = tk.Frame(info, bg=COL_TILE)
+                row.pack(fill="x", padx=si(8), pady=si(2))
+                tk.Label(row, text=f"{k}:", width=12, anchor="w", bg=COL_TILE, fg="#1c1c1c",
+                         font=self._font(10, "bold")).pack(side="left")
+                tk.Label(row, text=v, anchor="w", bg=COL_TILE, fg="#222222",
+                         font=self._font(10)).pack(side="left", fill="x", expand=True)
+
+            tk.Label(
+                body, text="DME Scene Authoring Environment  |  Internal Distribution",
+                anchor="w", bg=COL_PANEL, fg="#444444", font=self._font(9, "italic")
+            ).pack(fill="x", padx=si(12), pady=(si(4), si(8)))
+
+        self._open_software_dialog("About gris.exe", _body, width=420)
 
     # ---- playback ----------------------------------------------------------
     def _snapshot_obj(self, o):
