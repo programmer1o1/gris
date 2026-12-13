@@ -1,0 +1,4 @@
+-r requirements.txt
+pyinstaller>=6.16
+pyinstaller-hooks-contrib
+pillow

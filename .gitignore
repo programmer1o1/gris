@@ -1,7 +1,38 @@
+# Python
 __pycache__/
 *.py[cod]
-.DS_Store
-saves/
+.venv/
+venv/
+*.egg-info/
+
+# Packaging
 build/
 dist/
+releases/
 *.spec
+
+# Local projects
+saves/
+backups/
+gris_backup_*.py
+gris_gpu_backup_*.py
+build_backup_*.py
+
+# Local development assets
+fonts/
+*.ttf
+*.otf
+
+# Operating systems
+.DS_Store
+._*
+Thumbs.db
+Desktop.ini
+
+# Editors
+.vscode/
+.idea/
+
+# Local configuration
+.env
+.env.*
